@@ -1,5 +1,6 @@
 import { ranks, suits, hands, calculate, best, why } from './poker.js';
 import { known, fmt, btn, esc, face, mini, guide, show } from './view.js';
+import { readCards, loadSettings, saveSettings, configured } from './scan.js';
 
 const $ = (s) => document.querySelector(s),
   table = $('#table'),
@@ -65,6 +66,10 @@ let api,
 let waiting = false,
   tabId = random(),
   viewerReady = false;
+// Camera scan: { target: 'd' | 'p' | 'm<i>', status, draft, unsure, note, error, photo }
+let scan = null,
+  scanJob = 0,
+  scanAbort = null;
 let prefix = 'river.v1.';
 const url = () => location.origin + location.pathname + '#' + roomId;
 const at = () => Date.now() + offset;
@@ -126,6 +131,7 @@ function popup(key, content) {
   modal.scrollTop = 0;
 }
 function dismiss() {
+  endScan();
   mode = '';
   modal.close();
   box.innerHTML = '';
@@ -161,6 +167,7 @@ function home() {
     '<div class="rr-divider"></div>' +
     tiny('ผู้เล่นสแกน QR หรือเปิดลิงก์จาก Dealer เพื่อเข้าห้อง') +
     btn('guide', 'คู่มือลำดับไพ่', 'rr-full') +
+    btn('scanSetup', 'ตั้งค่าสแกนไพ่ด้วยกล้อง', 'rr-full rr-wide') +
     '</div>';
 }
 function missing() {
@@ -306,7 +313,9 @@ function onRoom(state) {
     store('hole.' + roomId, null);
     if (me) me = emptyProfile(me.name, me.share);
     toast('เริ่มมือ #' + r.round);
-  } else if (boardChanged && ['pick', 'compare', 'manual', 'results'].includes(mode)) dismiss();
+  } else if (boardChanged && mode === 'pick' && edit.side === 'x') drawScan();
+  else if (boardChanged && ['pick', 'compare', 'manual', 'results'].includes(mode)) dismiss();
+  else if (boardChanged && mode === 'scan') drawScan();
   if (owner || me) {
     remember();
     render();
@@ -352,7 +361,8 @@ function banner() {
     '</div>' +
     (n ? '<div class="rr-slots"><span>Flop</span><span>Turn</span><span>River</span></div>' : '') +
     (owner
-      ? '<div class="rr-line rr-actions">' +
+      ? btn('scan_d', '📷 สแกนไพ่กลางด้วยกล้อง', 'rr-ghost rr-wide') +
+        '<div class="rr-line rr-actions">' +
         btn('qr', 'แสดง QR Code', 'rr-ghost') +
         btn('settings', 'ตั้งค่า Blind', 'rr-ghost') +
         '</div>'
@@ -407,8 +417,9 @@ function player() {
       '<div><div class="rr-muted">มือตอนนี้</div><div class="rr-hand" id="rr-hand">' +
       (ok ? '…' : '—') +
       '</div></div></div>';
+    html += btn('scan_p', '📷 สแกนไพ่ในมือด้วยกล้อง', 'rr-text rr-wide');
     if (clash) html += '<div class="rr-alert">ไพ่ซ้ำกับไพ่กลาง ตรวจไพ่ของคุณอีกครั้ง</div>';
-    else if (!ok) html += tiny('แตะช่องไพ่ เลือกดอก แล้วเลือกหน้าไพ่');
+    else if (!ok) html += tiny('แตะช่องไพ่เพื่อเลือกดอกและหน้าไพ่เอง หรือถ่ายรูปให้ระบบอ่านให้');
     else html += '<div id="rr-results" aria-live="polite">กำลังคำนวณ…</div>';
   }
   if (!me.fold)
@@ -445,14 +456,23 @@ function render() {
   }
 }
 function picker(side, i) {
-  const cards = side === 'd' ? board() : side === 'p' ? hole : manual[+side.slice(1)].cards;
+  const cards =
+    side === 'x'
+      ? scan.draft
+      : side === 'd'
+        ? board()
+        : side === 'p'
+          ? hole
+          : manual[+side.slice(1)].cards;
   edit = { side, i, cards, suit: null };
   drawPicker();
 }
 function drawPicker() {
   const { side, i, cards, suit } = edit;
-  const used = cards.filter((_, k) => k !== i).concat(side === 'd' ? [] : board());
+  const boardSide = side === 'd' || (side === 'x' && scan.target === 'd');
+  const used = cards.filter((_, k) => k !== i).concat(boardSide ? [] : board());
   const title = side === 'd' ? slots[i] + ' · ช่อง ' + (i + 1) : 'ไพ่ใบที่ ' + (i + 1);
+  const target = side === 'd' || side === 'p' ? side : side[0] === 'm' ? side : '';
   popup(
     'pick',
     topbar(title) +
@@ -474,13 +494,19 @@ function drawPicker() {
         )
         .join('') +
       '</div>' +
-      (cards[i] != null ? btn('remove', 'นำไพ่ออกจากช่องนี้', 'rr-rm') : ''),
+      (cards[i] != null ? btn('remove', 'นำไพ่ออกจากช่องนี้', 'rr-rm') : '') +
+      (target ? btn('scan_' + target, '📷 สแกนทั้งชุดด้วยกล้องแทน', 'rr-text rr-wide') : ''),
   );
 }
 async function changeCard(card) {
   const { side, i, cards } = edit;
   const next = cards.slice();
   next[i] = card;
+  if (side === 'x') {
+    scan.draft = next;
+    drawScan();
+    return;
+  }
   if (side === 'd') {
     await patch({ board: pairs(next) });
     manual = [];
@@ -492,6 +518,185 @@ async function changeCard(card) {
     return;
   }
   dismiss();
+}
+// ---- Camera scan: photo -> Claude -> cards to confirm -> board / hand / manual player ----
+const scanLimit = (target) => (target === 'd' ? 5 : 2);
+function scanCurrent(target) {
+  if (target === 'd') return board();
+  if (target === 'p') return hole;
+  return manual[+target.slice(1)]?.cards || [null, null];
+}
+function scanTitle(target) {
+  if (target === 'd') return 'สแกนไพ่กลาง';
+  if (target === 'p') return 'สแกนไพ่ในมือ';
+  return 'สแกนไพ่ของ ' + esc(manual[+target.slice(1)]?.name || '');
+}
+function scanStart(target) {
+  if (target[0] === 'm' && !manual[+target.slice(1)]) return;
+  endScan();
+  scan = { target, status: 'pick', draft: [], unsure: [], note: '', error: '', photo: '' };
+  if (configured()) drawScan();
+  else scanSettings();
+}
+function endScan() {
+  scanJob++;
+  scanAbort?.abort();
+  scanAbort = null;
+  if (scan?.photo) URL.revokeObjectURL(scan.photo);
+  scan = null;
+}
+function scanSettings() {
+  const s = loadSettings();
+  popup(
+    'scanSetup',
+    topbar('ตั้งค่าสแกนไพ่ด้วยกล้อง') +
+      tiny(
+        'ระบบส่งรูปไปให้ Claude (AI ของ Anthropic) อ่านดอกและหน้าไพ่ ต้องมี API key หรือ Proxy ที่ผู้ดูแลเว็บตั้งไว้ ค่าที่ใส่เก็บไว้ในเครื่องนี้เท่านั้น ไม่ส่งขึ้น Firebase',
+      ) +
+      form(
+        'scanCfg',
+        '<label>Claude API key<input id="apikey" type="password" autocomplete="off" spellcheck="false" placeholder="' +
+          (s.key ? 'บันทึกไว้แล้ว · เว้นว่างเพื่อใช้ค่าเดิม' : 'sk-ant-…') +
+          '"></label>' +
+          '<label>หรือ Proxy URL (ไม่ต้องใช้ API key)<input id="proxy" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://….workers.dev" value="' +
+          esc(s.proxy || '') +
+          '"></label>' +
+          tiny(
+            'ถ้าใส่ Proxy URL ระบบจะใช้ Proxy ก่อน · ขอ API key ได้ที่ platform.claude.com · ใช้เครื่องร่วมกับคนอื่น ให้ใช้ Proxy แทนการใส่ key',
+          ) +
+          enter('บันทึก'),
+      ) +
+      (s.key || s.proxy ? btn('scanForget', 'ลบการตั้งค่าในเครื่องนี้', 'rr-rm') : ''),
+  );
+}
+function scanProblems() {
+  const { target, draft } = scan;
+  const cards = known(draft),
+    limit = scanLimit(target);
+  const errors = [];
+  if (!cards.length) errors.push('ยังไม่มีไพ่ แตะช่องว่างเพื่อเพิ่มเอง หรือถ่ายใหม่');
+  if (cards.length > limit)
+    errors.push('มีไพ่ ' + cards.length + ' ใบ เกิน ' + limit + ' ใบ แตะใบที่ไม่ใช่แล้วกด “นำไพ่ออก”');
+  if (new Set(cards).size !== cards.length) errors.push('มีไพ่ซ้ำกัน');
+  if (target !== 'd') {
+    const taken = new Set(board());
+    if (target[0] === 'm')
+      manual.forEach((m, k) => k !== +target.slice(1) && m.cards.forEach((x) => taken.add(x)));
+    if (cards.some((x) => taken.has(x)))
+      errors.push(target === 'p' ? 'ไพ่ซ้ำกับไพ่กลาง' : 'ไพ่ซ้ำกับไพ่กลางหรือผู้เล่นอื่น');
+  }
+  return errors;
+}
+function drawScan() {
+  if (!scan) return;
+  const { target, status, draft, unsure, note, error, photo } = scan;
+  const shot = photo ? '<img class="rr-shot" src="' + photo + '" alt="รูปที่ถ่าย">' : '';
+  const file = (capture, label, cl) =>
+    '<label class="rr-file ' +
+    cl +
+    '"><input type="file" accept="image/*" hidden' +
+    (capture ? ' capture="environment"' : '') +
+    '>' +
+    label +
+    '</label>';
+  const choose =
+    '<div class="rr-pair">' +
+    file(true, '📷 ถ่ายรูป', 'rr-action') +
+    file(false, '🖼️ เลือกรูป', '') +
+    '</div>';
+  let html = topbar(scanTitle(target));
+  if (status === 'pick') {
+    html +=
+      tiny(
+        target === 'd'
+          ? 'วางไพ่กลางเรียงจากซ้ายไปขวา (Flop → Turn → River) ถ่ายให้เห็นมุมไพ่ทุกใบชัด ๆ ไม่มีแสงสะท้อน'
+          : 'ถ่ายไพ่ 2 ใบให้เห็นมุมไพ่ชัด ๆ ระวังอย่าให้คนอื่นเห็นจอ',
+      ) +
+      (known(scanCurrent(target)).length ? tiny('ไพ่ที่สแกนได้จะแทนที่ไพ่เดิมหลังกดยืนยัน') : '') +
+      choose +
+      btn('scanSetup', 'ตั้งค่าการสแกน', 'rr-text rr-wide');
+  } else if (status === 'busy') {
+    html +=
+      shot +
+      '<div class="rr-line rr-scanning" aria-live="polite"><span>กำลังอ่านไพ่จากรูป…</span></div>' +
+      btn('scanAgain', 'ยกเลิกแล้วถ่ายใหม่', 'rr-text rr-wide');
+  } else if (status === 'error') {
+    html +=
+      shot +
+      '<div class="rr-alert" role="alert">' +
+      esc(error) +
+      '</div>' +
+      choose +
+      btn('scanSetup', 'ตั้งค่าการสแกน', 'rr-text rr-wide');
+  } else {
+    const problems = scanProblems();
+    html +=
+      shot +
+      '<div class="rr-muted">ตรวจให้ตรงกับไพ่จริง แตะไพ่เพื่อแก้ · กรอบแดงคือใบที่ระบบไม่มั่นใจ</div>' +
+      '<div class="rr-draft">' +
+      draft
+        .map((x, k) =>
+          face(x, 'x' + k, target === 'd' ? slots[k] || '+' : '+').replace(
+            'class="cursor-interaction rr-face',
+            'class="cursor-interaction rr-face' + (x != null && unsure.includes(x) ? ' rr-unsure' : ''),
+          ),
+        )
+        .join('') +
+      '</div>' +
+      (note ? tiny(esc(note)) : '') +
+      problems.map((t) => '<div class="rr-alert">' + t + '</div>').join('') +
+      '<div class="rr-pair">' +
+      btn('scanAgain', 'ถ่ายใหม่') +
+      btn('scanUse', 'ใช้ไพ่ชุดนี้', 'rr-action', problems.length ? 'disabled' : '') +
+      '</div>';
+  }
+  popup('scan', html);
+}
+async function recognize(file) {
+  const s = scan,
+    job = ++scanJob;
+  scanAbort?.abort();
+  scanAbort = new AbortController();
+  if (s.photo) URL.revokeObjectURL(s.photo);
+  Object.assign(s, { status: 'busy', error: '', photo: URL.createObjectURL(file) });
+  drawScan();
+  try {
+    const out = await readCards(file, s.target === 'd' ? 'board' : 'hand', scanAbort.signal);
+    if (job !== scanJob || scan !== s) return;
+    const cards = out.cards.map((c) => c.card),
+      size = Math.max(scanLimit(s.target), cards.length);
+    Object.assign(s, {
+      status: 'done',
+      draft: Array.from({ length: size }, (_, k) => cards[k] ?? null),
+      unsure: out.cards.filter((c) => !c.sure).map((c) => c.card),
+      note: out.note,
+    });
+  } catch (e) {
+    if (job !== scanJob || scan !== s) return;
+    Object.assign(s, { status: 'error', error: String(e?.message || e) });
+  }
+  if (mode === 'scan') drawScan();
+}
+async function useScan() {
+  if (!scan || scan.status !== 'done' || scanProblems().length) return;
+  const { target } = scan,
+    cards = known(scan.draft),
+    fill = (n) => Array.from({ length: n }, (_, k) => cards[k] ?? null);
+  if (target === 'd') {
+    await patch({ board: pairs(fill(5)) });
+    manual = [];
+    selected.clear();
+    dismiss();
+    toast('ใส่ไพ่กลาง ' + cards.length + ' ใบแล้ว');
+  } else if (target === 'p') {
+    await savePlayer(fill(2));
+    dismiss();
+  } else {
+    const m = manual[+target.slice(1)];
+    if (m) m.cards = fill(2);
+    endScan();
+    compareScreen();
+  }
 }
 function qr() {
   popup(
@@ -601,6 +806,7 @@ function compareScreen() {
             esc(p.name) +
             ' · กรอกเอง</strong><div class="rr-inline">' +
             p.cards.map((v, k) => face(v, 'm' + i + '_' + k, '+')).join('') +
+            btn('scan_m' + i, '📷 สแกน', 'rr-text', 'aria-label="สแกนไพ่ของ ' + esc(p.name) + '"') +
             btn('del' + i, 'ลบ', 'rr-text rr-close') +
             '</div></div>',
         )
@@ -702,7 +908,7 @@ function timer(bb, minutes) {
     base: 0,
   };
 }
-async function submit(formId) {
+async function submit(formId, submitter) {
   switch (formId) {
     case 'create': {
       const id = random();
@@ -747,7 +953,23 @@ async function submit(formId) {
       if (!name) throw Error('กรุณาใส่ชื่อ');
       if (manual.some((m) => m.name === name)) throw Error('ชื่อนี้มีแล้ว กรุณาใช้ชื่ออื่น');
       manual.push({ name, cards: [null, null] });
-      compareScreen();
+      if (submitter?.dataset.scan) scanStart('m' + (manual.length - 1));
+      else compareScreen();
+      return;
+    }
+    case 'scanCfg': {
+      const key = $('#apikey').value.trim(),
+        proxy = $('#proxy').value.trim().replace(/\/+$/, '');
+      const old = loadSettings();
+      if (proxy && !/^https:\/\/[^\s/]+/i.test(proxy) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(proxy))
+        throw Error('Proxy URL ต้องขึ้นต้นด้วย https://');
+      if (key && !/^sk-ant-/.test(key)) throw Error('API key ของ Claude ขึ้นต้นด้วย sk-ant-');
+      const next = { key: key || old.key || '', proxy };
+      if (!next.key && !next.proxy) throw Error('ใส่ API key หรือ Proxy URL อย่างน้อยหนึ่งอย่าง');
+      saveSettings(next);
+      toast('บันทึกการตั้งค่าสแกนแล้ว');
+      if (scan) drawScan();
+      else dismiss();
       return;
     }
   }
@@ -760,6 +982,14 @@ async function action(a) {
   if (/^m[0-9]+_[01]$/.test(a)) {
     const [side, k] = a.split('_');
     picker(side, +k);
+    return;
+  }
+  if (/^scan_(d|p|m[0-9]+)$/.test(a)) {
+    scanStart(a.slice(5));
+    return;
+  }
+  if (/^x[0-9]$/.test(a)) {
+    picker('x', +a[1]);
     return;
   }
   if (/^del[0-9]+$/.test(a)) {
@@ -778,8 +1008,31 @@ async function action(a) {
   }
   switch (a) {
     case 'cancel':
-      if (mode === 'manual' || (mode === 'pick' && edit.side[0] === 'm')) compareScreen();
+      if (mode === 'pick' && edit.side === 'x') drawScan();
+      else if (mode === 'scanSetup' && scan) drawScan();
+      else if ((mode === 'scan' || mode === 'scanSetup') && scan?.target[0] === 'm') {
+        endScan();
+        compareScreen();
+      } else if (mode === 'manual' || (mode === 'pick' && edit.side[0] === 'm')) compareScreen();
       else dismiss();
+      break;
+    case 'scanSetup':
+      scanSettings();
+      break;
+    case 'scanForget':
+      saveSettings(null);
+      toast('ลบการตั้งค่าสแกนแล้ว');
+      scanSettings();
+      break;
+    case 'scanAgain':
+      if (!scan) break;
+      scanAbort?.abort();
+      scanJob++;
+      Object.assign(scan, { status: 'pick', error: '' });
+      drawScan();
+      break;
+    case 'scanUse':
+      await useScan();
       break;
     case 'home':
       go();
@@ -885,7 +1138,16 @@ async function action(a) {
       compareScreen();
       break;
     case 'manual':
-      popup('manual', topbar('เพิ่มผู้เล่น') + form('extra', formName + enter('เพิ่มและกรอกไพ่')));
+      popup(
+        'manual',
+        topbar('เพิ่มผู้เล่น') +
+          form(
+            'extra',
+            formName +
+              '<button type="submit" class="rr-action" data-scan="1">เพิ่มและสแกนไพ่ด้วยกล้อง</button>' +
+              '<button type="submit">เพิ่มและกรอกไพ่เอง</button>',
+          ),
+      );
       break;
     case 'results':
       await results();
@@ -928,20 +1190,26 @@ async function run(fn, local = false) {
 }
 document.addEventListener('submit', (e) => {
   e.preventDefault();
-  run(() => submit(e.target.id));
+  const id = e.target.id;
+  run(() => submit(id, e.submitter), id === 'scanCfg');
 });
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-do]');
   if (!btn || btn.disabled) return;
   const a = btn.dataset.do;
-  run(
-    () => action(a),
-    ['guide', 'cancel', 'home', 'hide', 'resume', 'copy', 'qr', 'rejoin'].includes(a),
-  );
+  const local =
+    ['guide', 'cancel', 'home', 'hide', 'resume', 'copy', 'qr', 'rejoin'].includes(a) ||
+    /^(scan(?!Use)|x[0-9])/.test(a) ||
+    (mode === 'pick' && edit?.side === 'x' && /^(s[0-3]|r[0-9]+|remove)$/.test(a));
+  run(() => action(a), local);
 });
 document.addEventListener('change', (e) => {
   const el = e.target;
-  if (el.id === 'share') {
+  if (el.type === 'file') {
+    const file = el.files?.[0];
+    el.value = '';
+    if (file && scan) recognize(file);
+  } else if (el.id === 'share') {
     const share = el.checked;
     el.checked = me.share;
     run(() => savePlayer(hole, { share }));
