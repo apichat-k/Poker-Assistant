@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#0b4034" />
+    <meta name="referrer" content="no-referrer" />
+    <title>River Room · Poker Assistant</title>
+    <link rel="stylesheet" href="./table.css" />
+    <script src="./qr.js" defer></script>
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div id="river-room">
+      <header class="rr-line">
+        <div class="rr-brand"><span class="rr-disc">♠</span>River Room</div>
+        <span id="status">กำลังเชื่อมต่อ…</span>
+      </header>
+      <section id="table"><div class="rr-body">กำลังเปิดโต๊ะ…</div></section>
+      <div id="error" role="alert" hidden></div>
+      <footer>TEXAS HOLD’EM · POKER ASSISTANT</footer>
+      <dialog id="sheet" aria-label="ตัวเลือก">
+        <div id="content"></div>
+        <div id="alert" role="alert" class="rr-status"></div>
+      </dialog>
+      <div id="toast" role="status" hidden></div>
+      <noscript>เปิด JavaScript เพื่อใช้งาน</noscript>
+    </div>
+    <script>
+      window.addEventListener(
+        'error',
+        function (e) {
+          if (!window.started) {
+            const error = document.getElementById('error');
+            error.hidden = false;
+            error.textContent = 'โหลดเว็บไม่สำเร็จ ตรวจการเชื่อมต่อแล้วรีเฟรชหน้าเว็บ';
+          }
+        },
+        true,
+      );
+    </script>
+  </body>
+</html>
